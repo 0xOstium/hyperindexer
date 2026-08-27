@@ -51,25 +51,96 @@ function sub(a?: bigint, b?: bigint): bigint {
   return (a ?? 0n) - (b ?? 0n);
 }
 
+function subtractFloorZero(a?: bigint, b?: bigint): bigint {
+  const result = sub(a, b);
+  return result < 0n ? 0n : result;
+}
+
+function getCloseOrderCounters(orderType: string): {
+  totalTPOrders: bigint;
+  totalSLOrders: bigint;
+  totalLIQOrders: bigint;
+} {
+  switch (orderType) {
+    case "0":
+      return { totalTPOrders: 1n, totalSLOrders: 0n, totalLIQOrders: 0n };
+    case "1":
+      return { totalTPOrders: 0n, totalSLOrders: 1n, totalLIQOrders: 0n };
+    case "2":
+      return { totalTPOrders: 0n, totalSLOrders: 0n, totalLIQOrders: 1n };
+    default:
+      return { totalTPOrders: 0n, totalSLOrders: 0n, totalLIQOrders: 0n };
+  }
+}
+
+function proportionalAmount(amount: bigint, percentage: bigint): bigint {
+  const boundedPercentage = percentage > 10000n ? 10000n : percentage;
+  return amount * boundedPercentage / 10000n;
+}
+
 async function updateUserGroupStat(
   context: any,
-  userId: string, 
-  pairId: string, 
+  userId: string,
+  pairId: string,
   updates: Partial<UserGroupStatEntity>
 ): Promise<void> {
-  // Get the pair to determine group_id
+  // Resolve the group from the indexed pair before updating the aggregate.
   const pair = await context.Pair.get(pairId);
   if (!pair?.group_id) return;
-  
+
   const ugsId = `${userId}_${pair.group_id}`;
   const existing = await context.UserGroupStat.get(ugsId);
-  const updated: UserGroupStatEntity = {
+  const updated: Record<string, unknown> = {
+    ...(existing ?? {}),
     id: ugsId,
     user_id: userId,
     group_id: pair.group_id,
     ...updates,
-  } as unknown as UserGroupStatEntity;
-  context.UserGroupStat.set(existing ? { ...existing, ...updated } : updated);
+  };
+
+  // The callers provide deltas. Add them to the stored values instead of
+  // replacing cumulative statistics with the latest event delta.
+  const additiveFields = [
+    "totalOpenTrades",
+    "totalTrades",
+    "totalMarketOrders",
+    "totalOpenLimitOrders",
+    "totalTPOrders",
+    "totalSLOrders",
+    "totalLIQOrders",
+    "totalCancelledOrders",
+    "totalVolume",
+    "totalOpenVolume",
+    "totalClosedVolume",
+    "totalProfitTrades",
+    "totalLossTrades",
+    "totalPnL",
+    "totalClosedCollateral",
+    "totalDevFee",
+    "totalVaultFee",
+    "totalOracleFee",
+    "totalLiquidationFee",
+    "totalRolloverFee",
+    "netFundingPayment",
+  ];
+
+  for (const field of additiveFields) {
+    const delta = (updates as unknown as Record<string, unknown>)[field];
+    if (typeof delta === "bigint") {
+      const current = (existing as unknown as Record<string, unknown> | undefined)?.[field];
+      const nextValue = add(
+        typeof current === "bigint" ? current : undefined,
+        delta
+      );
+      updated[field] =
+        ["totalOpenTrades", "totalOpenLimitOrders", "totalOpenVolume"].includes(field) &&
+        nextValue < 0n
+          ? 0n
+          : nextValue;
+    }
+  }
+
+  context.UserGroupStat.set(updated as unknown as UserGroupStatEntity);
 }
 
 
@@ -870,9 +941,10 @@ OstiumTradingCallbacks.MarketOpenExecuted.handler(
   }
 );
 
-OstiumTradingCallbacks.MarketCloseExecuted.handler(
-  async ({ event, context }) => {
-    const orderClose: OrderEntity = {
+const handleMarketCloseExecuted = async ({ event, context }: any): Promise<void> => {
+  const closePercentage = (event.params.percentageClosed as bigint | undefined) ?? 10000n;
+  const isFullClose = closePercentage >= 10000n;
+  const orderClose: OrderEntity = {
       id: `${event.chainId}_${event.block.number}_${event.logIndex}`,
       orderType: "market_close_exec",
       orderAction: "close",
@@ -889,7 +961,7 @@ OstiumTradingCallbacks.MarketCloseExecuted.handler(
       executedBlock: event.block.number,
       isPending: false,
       isCancelled: false,
-      closePercent: 100n,
+      closePercent: closePercentage,
       collateral: 0n,
       notional: 0n,
       tradeNotional: 0n,
@@ -913,10 +985,28 @@ OstiumTradingCallbacks.MarketCloseExecuted.handler(
     const tId = event.params.tradeId.toString();
     const tr = await context.Trade.get(tId);
     if (tr) {
+      const closedCollateral = proportionalAmount(
+        tr.collateral as unknown as bigint,
+        closePercentage
+      );
+      const closedTradeNotional = proportionalAmount(
+        tr.tradeNotional as unknown as bigint,
+        closePercentage
+      );
+      const isProfit = event.params.percentProfit > 0n;
       const closed: TradeEntity = {
         ...tr,
-        isOpen: false,
-        closePrice: event.params.price,
+        isOpen: !isFullClose,
+        collateral: isFullClose
+          ? tr.collateral
+          : (tr.collateral as unknown as bigint) - closedCollateral,
+        notional: isFullClose
+          ? tr.notional
+          : (tr.notional as unknown as bigint) - closedTradeNotional,
+        tradeNotional: isFullClose
+          ? tr.tradeNotional
+          : (tr.tradeNotional as unknown as bigint) - closedTradeNotional,
+        closePrice: isFullClose ? event.params.price : tr.closePrice,
       } as unknown as TradeEntity;
       context.Trade.set(closed);
 
@@ -924,32 +1014,31 @@ OstiumTradingCallbacks.MarketCloseExecuted.handler(
       const userId = tr.trader?.toLowerCase();
       if (userId) {
         const user = await context.User.get(userId);
-        const isProfit = event.params.percentProfit > 0n;
         const userUpdated: UserEntity = {
           id: userId,
-          totalOpenTrades: add(
+          totalOpenTrades: subtractFloorZero(
             user?.totalOpenTrades as unknown as bigint | undefined,
-            -1n
+            isFullClose ? 1n : 0n
           ),
           totalClosedVolume: add(
             user?.totalClosedVolume as unknown as bigint | undefined,
-            tr.tradeNotional as unknown as bigint
+            closedTradeNotional
           ),
-          totalOpenVolume: add(
+          totalOpenVolume: subtractFloorZero(
             user?.totalOpenVolume as unknown as bigint | undefined,
-            -(tr.tradeNotional as unknown as bigint)
+            closedTradeNotional
           ),
           totalClosedCollateral: add(
             user?.totalClosedCollateral as unknown as bigint | undefined,
-            tr.collateral as unknown as bigint
+            closedCollateral
           ),
           totalProfitTrades: add(
             user?.totalProfitTrades as unknown as bigint | undefined,
-            isProfit ? 1n : 0n
+            isFullClose && isProfit ? 1n : 0n
           ),
           totalLossTrades: add(
             user?.totalLossTrades as unknown as bigint | undefined,
-            isProfit ? 0n : 1n
+            isFullClose && !isProfit ? 1n : 0n
           ),
           totalPnL: add(
             user?.totalPnL as unknown as bigint | undefined,
@@ -967,29 +1056,29 @@ OstiumTradingCallbacks.MarketCloseExecuted.handler(
             id: upsId,
             user_id: userId,
             pair_id: pairId,
-            totalOpenTrades: add(
+            totalOpenTrades: subtractFloorZero(
               ups?.totalOpenTrades as unknown as bigint | undefined,
-              -1n
+              isFullClose ? 1n : 0n
             ),
             totalClosedVolume: add(
               ups?.totalClosedVolume as unknown as bigint | undefined,
-              tr.tradeNotional as unknown as bigint
+              closedTradeNotional
             ),
-            totalOpenVolume: add(
+            totalOpenVolume: subtractFloorZero(
               ups?.totalOpenVolume as unknown as bigint | undefined,
-              -(tr.tradeNotional as unknown as bigint)
+              closedTradeNotional
             ),
             totalClosedCollateral: add(
               ups?.totalClosedCollateral as unknown as bigint | undefined,
-              tr.collateral as unknown as bigint
+              closedCollateral
             ),
             totalProfitTrades: add(
               ups?.totalProfitTrades as unknown as bigint | undefined,
-              isProfit ? 1n : 0n
+              isFullClose && isProfit ? 1n : 0n
             ),
             totalLossTrades: add(
               ups?.totalLossTrades as unknown as bigint | undefined,
-              isProfit ? 0n : 1n
+              isFullClose && !isProfit ? 1n : 0n
             ),
             totalPnL: add(
               ups?.totalPnL as unknown as bigint | undefined,
@@ -1002,13 +1091,13 @@ OstiumTradingCallbacks.MarketCloseExecuted.handler(
           
           // Update UserGroupStat
           await updateUserGroupStat(context, userId, pairId, {
-            totalOpenTrades: add(undefined, -1n),
-            totalClosedVolume: add(undefined, tr.tradeNotional as unknown as bigint),
-            totalOpenVolume: add(undefined, -(tr.tradeNotional as unknown as bigint)),
-            totalClosedCollateral: add(undefined, tr.collateral as unknown as bigint),
-            totalProfitTrades: add(undefined, isProfit ? 1n : 0n),
-            totalLossTrades: add(undefined, isProfit ? 0n : 1n),
-            totalPnL: add(undefined, event.params.percentProfit),
+            totalOpenTrades: isFullClose ? -1n : 0n,
+            totalClosedVolume: closedTradeNotional,
+            totalOpenVolume: -closedTradeNotional,
+            totalClosedCollateral: closedCollateral,
+            totalProfitTrades: isFullClose && isProfit ? 1n : 0n,
+            totalLossTrades: isFullClose && !isProfit ? 1n : 0n,
+            totalPnL: event.params.percentProfit,
           });
         }
       }
@@ -1020,9 +1109,9 @@ OstiumTradingCallbacks.MarketCloseExecuted.handler(
         if (pair) {
           const pairUpdated: PairEntity = {
             ...pair,
-            totalOpenTrades: add(
+            totalOpenTrades: subtractFloorZero(
               pair.totalOpenTrades as unknown as bigint | undefined,
-              -1n
+              isFullClose ? 1n : 0n
             ),
           } as unknown as PairEntity;
           context.Pair.set(pairUpdated);
@@ -1031,28 +1120,27 @@ OstiumTradingCallbacks.MarketCloseExecuted.handler(
 
       // Update MetaData
       const meta = await getMeta(context);
-      const isProfit = event.params.percentProfit > 0n;
       const metaUpdated: MetaDataEntity = {
         ...meta,
-        totalOpenTrades: add(
+        totalOpenTrades: subtractFloorZero(
           meta.totalOpenTrades as unknown as bigint | undefined,
-          -1n
+          isFullClose ? 1n : 0n
         ),
         totalClosedVolume: add(
           meta.totalClosedVolume as unknown as bigint | undefined,
-          tr.tradeNotional as unknown as bigint
+          closedTradeNotional
         ),
-        totalOpenVolume: add(
+        totalOpenVolume: subtractFloorZero(
           meta.totalOpenVolume as unknown as bigint | undefined,
-          -(tr.tradeNotional as unknown as bigint)
+          closedTradeNotional
         ),
         totalProfitTrades: add(
           meta.totalProfitTrades as unknown as bigint | undefined,
-          isProfit ? 1n : 0n
+          isFullClose && isProfit ? 1n : 0n
         ),
         totalLossTrades: add(
           meta.totalLossTrades as unknown as bigint | undefined,
-          isProfit ? 0n : 1n
+          isFullClose && !isProfit ? 1n : 0n
         ),
         totalPnL: add(
           meta.totalPnL as unknown as bigint | undefined,
@@ -1061,8 +1149,10 @@ OstiumTradingCallbacks.MarketCloseExecuted.handler(
       } as unknown as MetaDataEntity;
       context.MetaData.set(metaUpdated);
     }
-  }
-);
+};
+
+OstiumTradingCallbacks.MarketCloseExecuted.handler(handleMarketCloseExecuted);
+OstiumTradingCallbacks.MarketCloseExecutedV2.handler(handleMarketCloseExecuted);
 
 OstiumTradingCallbacks.LimitOpenExecuted.handler(async ({ event, context }) => {
   const t = event.params._2;
@@ -1166,10 +1256,10 @@ OstiumTradingCallbacks.LimitOpenExecuted.handler(async ({ event, context }) => {
         user?.totalOpenVolume as unknown as bigint | undefined,
         event.params.tradeNotional
       ),
-      totalOpenLimitOrders: add(
+      totalOpenLimitOrders: subtractFloorZero(
         user?.totalOpenLimitOrders as unknown as bigint | undefined,
-        -1n
-      ), // Limit was consumed
+        1n
+      ), // The limit order was consumed
     } as unknown as UserEntity;
     context.User.set(user ? { ...user, ...userUpdated } : userUpdated);
 
@@ -1195,13 +1285,64 @@ OstiumTradingCallbacks.LimitOpenExecuted.handler(async ({ event, context }) => {
           ups?.totalOpenVolume as unknown as bigint | undefined,
           event.params.tradeNotional
         ),
-        totalOpenLimitOrders: add(
+      totalOpenLimitOrders: subtractFloorZero(
           ups?.totalOpenLimitOrders as unknown as bigint | undefined,
-          -1n
+          1n
         ),
       } as unknown as UserPairStatEntity;
       context.UserPairStat.set(ups ? { ...ups, ...upsUpdated } : upsUpdated);
+
+      await updateUserGroupStat(context, userId, pairIdForStats, {
+        totalOpenTrades: 1n,
+        totalTrades: 1n,
+        totalOpenLimitOrders: -1n,
+        totalVolume: event.params.tradeNotional,
+        totalOpenVolume: event.params.tradeNotional,
+      });
+
+      const pair = await context.Pair.get(pairIdForStats);
+      if (pair) {
+        const updatedPair: PairEntity = {
+          ...pair,
+          totalOpenTrades: add(
+            pair.totalOpenTrades as unknown as bigint | undefined,
+            1n
+          ),
+          volume: add(
+            pair.volume as unknown as bigint | undefined,
+            event.params.tradeNotional
+          ),
+          totalOpenLimitOrders: subtractFloorZero(
+            pair.totalOpenLimitOrders as unknown as bigint | undefined,
+            1n
+          ),
+        } as unknown as PairEntity;
+        context.Pair.set(updatedPair);
+      }
     }
+
+    const meta = await getMeta(context);
+    const updatedMeta: MetaDataEntity = {
+      ...meta,
+      totalOpenTrades: add(
+        meta.totalOpenTrades as unknown as bigint | undefined,
+        1n
+      ),
+      totalTrades: add(meta.totalTrades as unknown as bigint | undefined, 1n),
+      totalVolume: add(
+        meta.totalVolume as unknown as bigint | undefined,
+        event.params.tradeNotional
+      ),
+      totalOpenVolume: add(
+        meta.totalOpenVolume as unknown as bigint | undefined,
+        event.params.tradeNotional
+      ),
+      totalOpenLimitOrders: subtractFloorZero(
+        meta.totalOpenLimitOrders as unknown as bigint | undefined,
+        1n
+      ),
+    } as unknown as MetaDataEntity;
+    context.MetaData.set(updatedMeta);
   }
 });
 
@@ -1224,7 +1365,7 @@ OstiumTradingCallbacks.LimitCloseExecuted.handler(
       executedBlock: event.block.number,
       isPending: false,
       isCancelled: false,
-      closePercent: 100n,
+      closePercent: 10000n,
       collateral: 0n,
       notional: 0n,
       tradeNotional: 0n,
@@ -1249,6 +1390,10 @@ OstiumTradingCallbacks.LimitCloseExecuted.handler(
     const tId = event.params.tradeId.toString();
     const tr = await context.Trade.get(tId);
     if (tr) {
+      const closePercentage = 10000n;
+      const isFullClose = true;
+      const closedCollateral = tr.collateral as unknown as bigint;
+      const closedTradeNotional = tr.tradeNotional as unknown as bigint;
       const closed: TradeEntity = {
         ...tr,
         isOpen: false,
@@ -1261,31 +1406,34 @@ OstiumTradingCallbacks.LimitCloseExecuted.handler(
       if (userId) {
         const user = await context.User.get(userId);
         const isProfit = event.params.percentProfit > 0n;
+        const closeCounters = getCloseOrderCounters(
+          event.params.orderType.toString()
+        );
         const userUpdated: UserEntity = {
           id: userId,
-          totalOpenTrades: add(
+          totalOpenTrades: subtractFloorZero(
             user?.totalOpenTrades as unknown as bigint | undefined,
-            -1n
+            isFullClose ? 1n : 0n
           ),
           totalClosedVolume: add(
             user?.totalClosedVolume as unknown as bigint | undefined,
-            tr.tradeNotional as unknown as bigint
+            closedTradeNotional
           ),
-          totalOpenVolume: add(
+          totalOpenVolume: subtractFloorZero(
             user?.totalOpenVolume as unknown as bigint | undefined,
-            -(tr.tradeNotional as unknown as bigint)
+            closedTradeNotional
           ),
           totalClosedCollateral: add(
             user?.totalClosedCollateral as unknown as bigint | undefined,
-            tr.collateral as unknown as bigint
+            closedCollateral
           ),
           totalProfitTrades: add(
             user?.totalProfitTrades as unknown as bigint | undefined,
-            isProfit ? 1n : 0n
+            isFullClose && isProfit ? 1n : 0n
           ),
           totalLossTrades: add(
             user?.totalLossTrades as unknown as bigint | undefined,
-            isProfit ? 0n : 1n
+            isFullClose && !isProfit ? 1n : 0n
           ),
           totalPnL: add(
             user?.totalPnL as unknown as bigint | undefined,
@@ -1293,18 +1441,145 @@ OstiumTradingCallbacks.LimitCloseExecuted.handler(
           ),
           totalTPOrders: add(
             user?.totalTPOrders as unknown as bigint | undefined,
-            1n
-          ), // Count as TP order
+            closeCounters.totalTPOrders
+          ),
+          totalSLOrders: add(
+            user?.totalSLOrders as unknown as bigint | undefined,
+            closeCounters.totalSLOrders
+          ),
+          totalLIQOrders: add(
+            user?.totalLIQOrders as unknown as bigint | undefined,
+            closeCounters.totalLIQOrders
+          ),
         } as unknown as UserEntity;
         context.User.set(user ? { ...user, ...userUpdated } : userUpdated);
+
+        const pairId = tr.pair_id;
+        if (pairId) {
+          const upsId = `${userId}_${pairId}`;
+          const ups = await context.UserPairStat.get(upsId);
+          const upsUpdated: UserPairStatEntity = {
+            id: upsId,
+            user_id: userId,
+            pair_id: pairId,
+            totalOpenTrades: subtractFloorZero(
+              ups?.totalOpenTrades as unknown as bigint | undefined,
+              isFullClose ? 1n : 0n
+            ),
+            totalClosedVolume: add(
+              ups?.totalClosedVolume as unknown as bigint | undefined,
+              closedTradeNotional
+            ),
+            totalOpenVolume: subtractFloorZero(
+              ups?.totalOpenVolume as unknown as bigint | undefined,
+              closedTradeNotional
+            ),
+            totalClosedCollateral: add(
+              ups?.totalClosedCollateral as unknown as bigint | undefined,
+              closedCollateral
+            ),
+            totalProfitTrades: add(
+              ups?.totalProfitTrades as unknown as bigint | undefined,
+              isFullClose && isProfit ? 1n : 0n
+            ),
+            totalLossTrades: add(
+              ups?.totalLossTrades as unknown as bigint | undefined,
+              isFullClose && !isProfit ? 1n : 0n
+            ),
+            totalPnL: add(
+              ups?.totalPnL as unknown as bigint | undefined,
+              event.params.percentProfit
+            ),
+            totalTPOrders: add(
+              ups?.totalTPOrders as unknown as bigint | undefined,
+              closeCounters.totalTPOrders
+            ),
+            totalSLOrders: add(
+              ups?.totalSLOrders as unknown as bigint | undefined,
+              closeCounters.totalSLOrders
+            ),
+            totalLIQOrders: add(
+              ups?.totalLIQOrders as unknown as bigint | undefined,
+              closeCounters.totalLIQOrders
+            ),
+          } as unknown as UserPairStatEntity;
+          context.UserPairStat.set(ups ? { ...ups, ...upsUpdated } : upsUpdated);
+
+          await updateUserGroupStat(context, userId, pairId, {
+            totalOpenTrades: isFullClose ? -1n : 0n,
+            totalClosedVolume: closedTradeNotional,
+            totalOpenVolume: -closedTradeNotional,
+            totalClosedCollateral: closedCollateral,
+            totalProfitTrades: isFullClose && isProfit ? 1n : 0n,
+            totalLossTrades: isFullClose && !isProfit ? 1n : 0n,
+            totalPnL: event.params.percentProfit,
+            totalTPOrders: closeCounters.totalTPOrders,
+            totalSLOrders: closeCounters.totalSLOrders,
+            totalLIQOrders: closeCounters.totalLIQOrders,
+          });
+
+          const pair = await context.Pair.get(pairId);
+          if (pair) {
+            const updatedPair: PairEntity = {
+              ...pair,
+              totalOpenTrades: subtractFloorZero(
+                pair.totalOpenTrades as unknown as bigint | undefined,
+                isFullClose ? 1n : 0n
+              ),
+            } as unknown as PairEntity;
+            context.Pair.set(updatedPair);
+          }
+        }
+
+        const meta = await getMeta(context);
+        const metaUpdated: MetaDataEntity = {
+          ...meta,
+          totalOpenTrades: subtractFloorZero(
+            meta.totalOpenTrades as unknown as bigint | undefined,
+            isFullClose ? 1n : 0n
+          ),
+          totalClosedVolume: add(
+            meta.totalClosedVolume as unknown as bigint | undefined,
+            closedTradeNotional
+          ),
+          totalOpenVolume: subtractFloorZero(
+            meta.totalOpenVolume as unknown as bigint | undefined,
+            closedTradeNotional
+          ),
+          totalProfitTrades: add(
+            meta.totalProfitTrades as unknown as bigint | undefined,
+            isFullClose && isProfit ? 1n : 0n
+          ),
+          totalLossTrades: add(
+            meta.totalLossTrades as unknown as bigint | undefined,
+            isFullClose && !isProfit ? 1n : 0n
+          ),
+          totalPnL: add(
+            meta.totalPnL as unknown as bigint | undefined,
+            event.params.percentProfit
+          ),
+          totalTPOrders: add(
+            meta.totalTPOrders as unknown as bigint | undefined,
+            closeCounters.totalTPOrders
+          ),
+          totalSLOrders: add(
+            meta.totalSLOrders as unknown as bigint | undefined,
+            closeCounters.totalSLOrders
+          ),
+          totalLIQOrders: add(
+            meta.totalLIQOrders as unknown as bigint | undefined,
+            closeCounters.totalLIQOrders
+          ),
+        } as unknown as MetaDataEntity;
+        context.MetaData.set(metaUpdated);
       }
     }
   }
 );
 
 // Fee tracking handlers
-OstiumTradingCallbacks.FeesCharged.handler(async ({ event, context }) => {
-  // Update Order entity with fees
+async function handleTradingCallbacksFees({ event, context }: any): Promise<void> {
+  // Store the fee event as an auditable order record.
   const orderEntity: OrderEntity = {
     id: `${event.chainId}_${event.block.number}_${event.logIndex}_fees`,
     orderType: "fees_charged",
@@ -1343,7 +1618,8 @@ OstiumTradingCallbacks.FeesCharged.handler(async ({ event, context }) => {
   } as unknown as OrderEntity;
   context.Order.set(orderEntity);
 
-  // Accumulate fees into Trade entity (same as PairsInfos version)
+  const rolloverFees = event.params.rolloverFees as bigint;
+  const fundingFees = event.params.fundingFees as bigint;
   const tradeId = event.params.tradeId.toString();
   const trade = await context.Trade.get(tradeId);
   if (trade) {
@@ -1351,32 +1627,70 @@ OstiumTradingCallbacks.FeesCharged.handler(async ({ event, context }) => {
       ...trade,
       rollover: add(
         trade.rollover as unknown as bigint | undefined,
-        event.params.rolloverFees
+        rolloverFees
       ),
       funding: add(
         trade.funding as unknown as bigint | undefined,
-        event.params.fundingFees
+        fundingFees
       ),
     } as unknown as TradeEntity;
     context.Trade.set(updatedTrade);
   }
 
-  // Update user fee counters
   const userId = event.params.trader.toLowerCase();
   const user = await context.User.get(userId);
   const userUpdated: UserEntity = {
     id: userId,
     totalRolloverFee: add(
       user?.totalRolloverFee as unknown as bigint | undefined,
-      event.params.rolloverFees
+      rolloverFees
     ),
     netFundingPayment: add(
       user?.netFundingPayment as unknown as bigint | undefined,
-      event.params.fundingFees
+      fundingFees
     ),
   } as unknown as UserEntity;
   context.User.set(user ? { ...user, ...userUpdated } : userUpdated);
-});
+
+  // Keep pair, group, and global fee aggregates aligned with the user total.
+  if (trade?.pair_id) {
+    const pairId = trade.pair_id;
+    const upsId = `${userId}_${pairId}`;
+    const ups = await context.UserPairStat.get(upsId);
+    const upsUpdated: UserPairStatEntity = {
+      id: upsId,
+      user_id: userId,
+      pair_id: pairId,
+      totalRolloverFee: add(
+        ups?.totalRolloverFee as unknown as bigint | undefined,
+        rolloverFees
+      ),
+      netFundingPayment: add(
+        ups?.netFundingPayment as unknown as bigint | undefined,
+        fundingFees
+      ),
+    } as unknown as UserPairStatEntity;
+    context.UserPairStat.set(ups ? { ...ups, ...upsUpdated } : upsUpdated);
+
+    await updateUserGroupStat(context, userId, pairId, {
+      totalRolloverFee: rolloverFees,
+      netFundingPayment: fundingFees,
+    });
+  }
+
+  const meta = await getMeta(context);
+  const metaUpdated: MetaDataEntity = {
+    ...meta,
+    totalRolloverFee: add(
+      meta.totalRolloverFee as unknown as bigint | undefined,
+      rolloverFees
+    ),
+  } as unknown as MetaDataEntity;
+  context.MetaData.set(metaUpdated);
+}
+
+OstiumTradingCallbacks.FeesCharged.handler(handleTradingCallbacksFees);
+OstiumTradingCallbacks.FeesChargedV2.handler(handleTradingCallbacksFees);
 
 OstiumTradingCallbacks.DevFeeCharged.handler(async ({ event, context }) => {
   // Create Order record for dev fee
