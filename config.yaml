@@ -116,6 +116,10 @@ networks:
             field_selection:
               transaction_fields:
                 - hash
+          - event: FeesChargedV2(uint256 indexed orderId, uint256 indexed tradeId, address indexed trader, int256 rolloverFees, int256 fundingFees)
+            field_selection:
+              transaction_fields:
+                - hash
           - event: Paused(bool paused)
       - name: OstiumVault
         address:
